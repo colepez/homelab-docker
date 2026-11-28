@@ -1,0 +1,25 @@
+# wol: UpSnap (Wake-on-LAN web UI: wake, ping/port status, scheduled wake/shutdown, network scan).
+# Magic packets are LAN broadcasts, so it needs host networking. To keep the UI (and its first-run admin
+# signup) off the LAN, it listens only on WOL_LISTEN (the edge bridge gateway, e.g. <gateway>:8090), which
+# nginx-proxy reaches over the edge network and serves as a LAN-only vhost behind the shared SSO gate.
+# The host firewall must allow the edge subnet to that port. Data (PocketBase SQLite): /srv/docker/wol/data.
+services:
+  upsnap:
+    image: ghcr.io/seriousm4x/upsnap:${WOL_UPSNAP_TAG:-5.7.3}
+    container_name: upsnap
+    network_mode: host
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      - TZ=${TZ}
+      - UPSNAP_HTTP_LISTEN=${WOL_LISTEN}
+      - UPSNAP_INTERVAL=*/30 * * * * *
+      - UPSNAP_SCAN_RANGE=${WOL_SCAN_RANGE}
+      - UPSNAP_WEBSITE_TITLE=Wake on LAN
+    volumes:
+      - /srv/docker/wol/data:/app/pb_data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://$${UPSNAP_HTTP_LISTEN}/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
