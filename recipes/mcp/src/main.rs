@@ -190,6 +190,52 @@ impl As {
         self.call(Method::GET, &format!("/api/recipes/{slug}"), &[], None).await
     }
 
+    /// Every tag or category (`kind` = "tags" | "categories") in the group.
+    async fn organizer_list(&self, kind: &str) -> Result<Vec<Value>, String> {
+        let res = self.call(Method::GET, &format!("/api/organizers/{kind}"), &[("perPage", "-1".into())], None).await?;
+        Ok(res["items"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// A household cookbook by slug or name (case-insensitive).
+    async fn cookbook(&self, which: &str) -> Result<Value, String> {
+        let w = which.trim();
+        let all = self.call(Method::GET, "/api/households/cookbooks", &[("perPage", "-1".into())], None).await?;
+        all["items"]
+            .as_array()
+            .and_then(|items| {
+                items.iter().find(|c| {
+                    c["slug"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(w))
+                        || c["name"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(w))
+                })
+            })
+            .cloned()
+            .ok_or_else(|| format!("no cookbook named {w:?}; use list_cookbooks to see the cookbooks"))
+    }
+
+    /// A cookbook as the model sees it: what it filters on (as tag/category names) and how many recipes it holds.
+    async fn cookbook_view(&self, cb: &Value, tags: &[Value], cats: &[Value]) -> Result<Value, String> {
+        let slug = cb["slug"].as_str().unwrap_or_default();
+        let count = self
+            .call(Method::GET, "/api/recipes", &[("perPage", "1".into()), ("cookbook", slug.to_owned())], None)
+            .await?;
+        let f = CookbookFilter::of(cb);
+        let filter = if f.simple {
+            json!({ "tags": f.tags.iter().map(|id| name_of(tags, id)).collect::<Vec<_>>(),
+                    "categories": f.categories.iter().map(|id| name_of(cats, id)).collect::<Vec<_>>() })
+        } else {
+            json!({ "custom": cb["queryFilterString"] })
+        };
+        Ok(json!({
+            "name": cb["name"],
+            "slug": slug,
+            "description": str_or_null(&cb["description"]),
+            "public": cb["public"],
+            "recipes": count["total"],
+            "filter": filter,
+            "url": format!("{}/g/{}/cookbooks/{slug}", self.public_url, self.group_slug),
+        }))
+    }
+
     /// Map tag/category names to Mealie organizer objects, creating any that don't exist yet.
     /// Matching is case-insensitive so "Dinner" and "dinner" don't become two tags.
     async fn organizers(&self, kind: &str, names: &[String]) -> Result<Value, String> {
@@ -498,6 +544,8 @@ struct SearchArgs {
     tag: Option<String>,
     /// Only recipes in this category name
     category: Option<String>,
+    /// Only recipes in this cookbook (name or slug)
+    cookbook: Option<String>,
     /// Max results (default 20, max 100)
     limit: Option<u32>,
 }
@@ -562,6 +610,124 @@ struct MealPlanGetArgs {
     start_date: String,
     /// Last day, YYYY-MM-DD
     end_date: String,
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Cookbooks
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What a Mealie cookbook selects. Mealie cookbooks are saved recipe filters, not lists; this library's convention is a
+/// tag per cookbook (`tags.id IN [...]`). `simple` means the filter is nothing but tag/category `IN` parts joined by
+/// OR, so it can be shown and edited as name lists (and recipes added by tagging them).
+struct CookbookFilter {
+    tags: Vec<String>,
+    categories: Vec<String>,
+    simple: bool,
+}
+
+impl CookbookFilter {
+    fn of(cb: &Value) -> Self {
+        let mut f = Self { tags: vec![], categories: vec![], simple: true };
+        let parts = cb["queryFilter"]["parts"].as_array().cloned().unwrap_or_default();
+        for (i, p) in parts.iter().enumerate() {
+            let has = |k: &str| p[k].as_str().is_some_and(|s| !s.trim().is_empty());
+            if (i > 0 && !p["logicalOperator"].as_str().is_some_and(|o| o.eq_ignore_ascii_case("OR")))
+                || has("leftParenthesis")
+                || has("rightParenthesis")
+                || !p["relationalOperator"].as_str().is_some_and(|o| o.eq_ignore_ascii_case("IN"))
+            {
+                f.simple = false;
+            }
+            let ids = p["value"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
+            match (p["attributeName"].as_str(), ids) {
+                (Some("tags.id"), Some(ids)) => f.tags.extend::<Vec<String>>(ids),
+                (Some("recipe_category.id" | "recipeCategory.id"), Some(ids)) => f.categories.extend::<Vec<String>>(ids),
+                _ => f.simple = false,
+            }
+        }
+        f
+    }
+
+    /// Mealie's filter syntax for "has any of these tags, or any of these categories". Ids are Mealie UUIDs.
+    fn to_query(tags: &[String], categories: &[String]) -> String {
+        let list = |ids: &[String]| ids.iter().map(|i| format!("\"{i}\"")).collect::<Vec<_>>().join(", ");
+        let mut parts = vec![];
+        if !tags.is_empty() {
+            parts.push(format!("tags.id IN [{}]", list(tags)));
+        }
+        if !categories.is_empty() {
+            parts.push(format!("recipe_category.id IN [{}]", list(categories)));
+        }
+        parts.join(" OR ")
+    }
+}
+
+fn name_of(items: &[Value], id: &str) -> String {
+    items
+        .iter()
+        .find(|i| i["id"].as_str() == Some(id))
+        .and_then(|i| i["name"].as_str())
+        .unwrap_or("(deleted)")
+        .to_owned()
+}
+
+fn ids(v: &Value) -> Vec<String> {
+    v.as_array().map(|a| a.iter().filter_map(|i| i["id"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CookbookArgs {
+    /// Cookbook name or slug, as returned by list_cookbooks
+    cookbook: String,
+    /// Max recipes to list (default 50, max 200)
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CreateCookbookArgs {
+    /// Cookbook title, e.g. "Weeknight Dinners"
+    name: String,
+    /// Short description shown on the cookbook page
+    description: Option<String>,
+    /// Recipes with any of these tags appear in the cookbook. Missing tags are created. If neither tags nor categories
+    /// are given, a tag with the cookbook's own name is created and used (the usual setup: tag a recipe to add it).
+    tags: Option<Vec<String>>,
+    /// Recipes in any of these categories also appear in the cookbook
+    categories: Option<Vec<String>>,
+    /// Visible without signing in, if the household is public (default false)
+    public: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct UpdateCookbookArgs {
+    /// Cookbook name or slug to change
+    cookbook: String,
+    /// New title (changes the slug)
+    name: Option<String>,
+    /// New description
+    description: Option<String>,
+    /// Visible without signing in, if the household is public
+    public: Option<bool>,
+    /// Replace the tags the cookbook selects on (missing tags are created). Omit to keep them.
+    tags: Option<Vec<String>>,
+    /// Replace the categories the cookbook selects on. Omit to keep them.
+    categories: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DeleteCookbookArgs {
+    /// Cookbook name or slug to delete
+    cookbook: String,
+    /// Must be true. Ask the user before deleting.
+    confirm: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CookbookRecipesArgs {
+    /// Cookbook name or slug
+    cookbook: String,
+    /// Recipe slugs, as returned by search_recipes (max 50)
+    slugs: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -718,6 +884,10 @@ impl Recipes {
                     None => return ok_json(json!({ "total": 0, "recipes": [], "note": format!("no {kind} named {name:?}") })),
                 }
             }
+        }
+        if let Some(c) = a.cookbook.filter(|c| !c.trim().is_empty()) {
+            let cb = try_tool!(m.cookbook(&c).await);
+            q.push(("cookbook", cb["slug"].as_str().unwrap_or_default().to_owned()));
         }
         let res = try_tool!(m.call(Method::GET, "/api/recipes", &q, None).await);
         let recipes: Vec<Value> = res["items"].as_array().map(|a| a.iter().map(|r| self.summary(r)).collect()).unwrap_or_default();
@@ -947,6 +1117,229 @@ impl Recipes {
             .unwrap_or_default();
         ok_json(json!({ "entries": entries }))
     }
+
+    #[tool(
+        description = "List the cookbooks with their recipe counts, links and what each one selects on. Mealie cookbooks \
+                       are saved filters: a recipe is in a cookbook when it has one of the cookbook's tags or categories.",
+        annotations(title = "List cookbooks", read_only_hint = true)
+    )]
+    async fn list_cookbooks(&self, Extension(parts): Extension<Parts>) -> ToolResult {
+        let m = try_tool!(self.me(&parts));
+        let all = try_tool!(m.call(Method::GET, "/api/households/cookbooks", &[("perPage", "-1".into()), ("orderBy", "position".into()), ("orderDirection", "asc".into())], None).await);
+        let (tags, cats) = (try_tool!(m.organizer_list("tags").await), try_tool!(m.organizer_list("categories").await));
+        let mut out = vec![];
+        for cb in all["items"].as_array().cloned().unwrap_or_default() {
+            out.push(try_tool!(m.cookbook_view(&cb, &tags, &cats).await));
+        }
+        ok_json(json!({ "cookbooks": out }))
+    }
+
+    #[tool(
+        description = "Show one cookbook and the recipes in it (name, slug, link for each).",
+        annotations(title = "Get cookbook", read_only_hint = true)
+    )]
+    async fn get_cookbook(&self, Extension(parts): Extension<Parts>, Parameters(a): Parameters<CookbookArgs>) -> ToolResult {
+        let m = try_tool!(self.me(&parts));
+        let cb = try_tool!(m.cookbook(&a.cookbook).await);
+        let (tags, cats) = (try_tool!(m.organizer_list("tags").await), try_tool!(m.organizer_list("categories").await));
+        let mut view = try_tool!(m.cookbook_view(&cb, &tags, &cats).await);
+        let q = [
+            ("cookbook", cb["slug"].as_str().unwrap_or_default().to_owned()),
+            ("perPage", a.limit.unwrap_or(50).clamp(1, 200).to_string()),
+            ("orderBy", "name".to_owned()),
+            ("orderDirection", "asc".to_owned()),
+        ];
+        let res = try_tool!(m.call(Method::GET, "/api/recipes", &q, None).await);
+        view["recipe_list"] = res["items"].as_array().map(|a| a.iter().map(|r| self.summary(r)).collect()).unwrap_or_default();
+        ok_json(view)
+    }
+
+    #[tool(
+        description = "Create a cookbook. By default it gets its own tag (same name as the cookbook), and recipes are added \
+                       with add_to_cookbook. Or pass existing tags/categories to make a cookbook of everything that has them.",
+        annotations(title = "Create cookbook", read_only_hint = false, destructive_hint = false)
+    )]
+    async fn create_cookbook(&self, Extension(parts): Extension<Parts>, Parameters(a): Parameters<CreateCookbookArgs>) -> ToolResult {
+        let m = try_tool!(self.me(&parts));
+        let name = a.name.trim();
+        if name.is_empty() || name.len() > 100 {
+            return tool_err("name is required (max 100 characters)");
+        }
+        if m.cookbook(name).await.is_ok() {
+            return tool_err(format!("a cookbook named {name:?} already exists"));
+        }
+        let mut tag_names = a.tags.unwrap_or_default();
+        let cat_names = a.categories.unwrap_or_default();
+        if tag_names.iter().chain(&cat_names).all(|n| n.trim().is_empty()) {
+            tag_names = vec![name.to_owned()];
+        }
+        let tags = try_tool!(m.organizers("tags", &tag_names).await);
+        let cats = try_tool!(m.organizers("categories", &cat_names).await);
+        let existing = try_tool!(m.call(Method::GET, "/api/households/cookbooks", &[("perPage", "-1".into())], None).await);
+        let body = json!({
+            "name": name,
+            "description": a.description.unwrap_or_default().trim(),
+            "public": a.public.unwrap_or(false),
+            "position": existing["items"].as_array().map_or(0, |i| i.len()) + 1,
+            "queryFilterString": CookbookFilter::to_query(&ids(&tags), &ids(&cats)),
+        });
+        let cb = try_tool!(m.call(Method::POST, "/api/households/cookbooks", &[], Some(body)).await);
+        tracing::info!(user = m.user, cookbook = cb["slug"].as_str().unwrap_or_default(), "created cookbook");
+        let (all_tags, all_cats) = (try_tool!(m.organizer_list("tags").await), try_tool!(m.organizer_list("categories").await));
+        ok_json(try_tool!(m.cookbook_view(&cb, &all_tags, &all_cats).await))
+    }
+
+    #[tool(
+        description = "Rename a cookbook, change its description or visibility, or change which tags/categories it selects on \
+                       (tags and categories each replace the old list; omit one to keep it).",
+        annotations(title = "Update cookbook", read_only_hint = false, destructive_hint = true, idempotent_hint = true)
+    )]
+    async fn update_cookbook(&self, Extension(parts): Extension<Parts>, Parameters(a): Parameters<UpdateCookbookArgs>) -> ToolResult {
+        let m = try_tool!(self.me(&parts));
+        let cb = try_tool!(m.cookbook(&a.cookbook).await);
+        let f = CookbookFilter::of(&cb);
+        let mut query = cb["queryFilterString"].as_str().unwrap_or_default().to_owned();
+        if a.tags.is_some() || a.categories.is_some() {
+            if !f.simple && (a.tags.is_none() || a.categories.is_none()) {
+                return tool_err("this cookbook has a custom filter; pass both tags and categories (either may be []) to replace it");
+            }
+            let tag_ids = match &a.tags {
+                Some(t) => ids(&try_tool!(m.organizers("tags", t).await)),
+                None => f.tags.clone(),
+            };
+            let cat_ids = match &a.categories {
+                Some(c) => ids(&try_tool!(m.organizers("categories", c).await)),
+                None => f.categories.clone(),
+            };
+            if tag_ids.is_empty() && cat_ids.is_empty() {
+                return tool_err("a cookbook needs at least one tag or category");
+            }
+            query = CookbookFilter::to_query(&tag_ids, &cat_ids);
+        }
+        let new_name = a.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        if new_name.is_some_and(|n| n.len() > 100) {
+            return tool_err("name is too long (max 100 characters)");
+        }
+        let body = json!({
+            "name": new_name.unwrap_or(cb["name"].as_str().unwrap_or_default()),
+            // a new name gets a new slug (Mealie derives it when none is sent)
+            "slug": if new_name.is_some() { Value::Null } else { cb["slug"].clone() },
+            "description": a.description.as_deref().map(str::trim).unwrap_or(cb["description"].as_str().unwrap_or_default()),
+            "public": a.public.unwrap_or(cb["public"].as_bool().unwrap_or(false)),
+            "position": cb["position"],
+            "queryFilterString": query,
+        });
+        let id = cb["id"].as_str().unwrap_or_default();
+        let updated = try_tool!(m.call(Method::PUT, &format!("/api/households/cookbooks/{id}"), &[], Some(body)).await);
+        tracing::info!(user = m.user, cookbook = updated["slug"].as_str().unwrap_or_default(), "updated cookbook");
+        let (tags, cats) = (try_tool!(m.organizer_list("tags").await), try_tool!(m.organizer_list("categories").await));
+        ok_json(try_tool!(m.cookbook_view(&updated, &tags, &cats).await))
+    }
+
+    #[tool(
+        description = "Delete a cookbook. The recipes and tags in it are kept. Only when the user explicitly asks; set confirm=true.",
+        annotations(title = "Delete cookbook", read_only_hint = false, destructive_hint = true)
+    )]
+    async fn delete_cookbook(&self, Extension(parts): Extension<Parts>, Parameters(a): Parameters<DeleteCookbookArgs>) -> ToolResult {
+        let m = try_tool!(self.me(&parts));
+        if !a.confirm {
+            return tool_err("not deleted: confirm must be true (ask the user first)");
+        }
+        let cb = try_tool!(m.cookbook(&a.cookbook).await);
+        let id = cb["id"].as_str().unwrap_or_default();
+        try_tool!(m.call(Method::DELETE, &format!("/api/households/cookbooks/{id}"), &[], None).await);
+        tracing::info!(user = m.user, cookbook = cb["slug"].as_str().unwrap_or_default(), "deleted cookbook");
+        ok_json(json!({ "deleted": cb["name"], "recipes_kept": true }))
+    }
+
+    #[tool(
+        description = "Add recipes to a cookbook by giving them the cookbook's tag. Works for tag-based cookbooks (the usual kind).",
+        annotations(title = "Add recipes to cookbook", read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+    )]
+    async fn add_to_cookbook(&self, Extension(parts): Extension<Parts>, Parameters(a): Parameters<CookbookRecipesArgs>) -> ToolResult {
+        self.cookbook_membership(parts, a, true).await
+    }
+
+    #[tool(
+        description = "Remove recipes from a cookbook by taking the cookbook's tags off them. The recipes themselves are kept.",
+        annotations(title = "Remove recipes from cookbook", read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+    )]
+    async fn remove_from_cookbook(&self, Extension(parts): Extension<Parts>, Parameters(a): Parameters<CookbookRecipesArgs>) -> ToolResult {
+        self.cookbook_membership(parts, a, false).await
+    }
+}
+
+impl Recipes {
+    /// Shared body of add_to_cookbook / remove_from_cookbook: tag or untag each recipe with the cookbook's tag(s).
+    async fn cookbook_membership(&self, parts: Parts, a: CookbookRecipesArgs, add: bool) -> ToolResult {
+        let m = try_tool!(self.me(&parts));
+        if a.slugs.is_empty() || a.slugs.len() > 50 {
+            return tool_err("pass between 1 and 50 recipe slugs");
+        }
+        let cb = try_tool!(m.cookbook(&a.cookbook).await);
+        let f = CookbookFilter::of(&cb);
+        let name = cb["name"].as_str().unwrap_or_default().to_owned();
+        if !f.simple || f.tags.is_empty() {
+            return tool_err(format!(
+                "{name:?} doesn't select on a tag, so recipes can't be added or removed one by one; \
+                 change the recipes' categories, or give the cookbook a tag with update_cookbook"
+            ));
+        }
+        let all_tags = try_tool!(m.organizer_list("tags").await);
+        let Some(tag) = all_tags.iter().find(|t| t["id"].as_str() == Some(f.tags[0].as_str())).cloned() else {
+            return tool_err(format!("the tag {name:?} selects on no longer exists; fix it with update_cookbook"));
+        };
+        let mut results = vec![];
+        for raw in &a.slugs {
+            let slug = match check_slug(raw) {
+                Ok(s) => s.to_owned(),
+                Err(e) => {
+                    results.push(json!({ "slug": raw, "error": e }));
+                    continue;
+                }
+            };
+            let r = match m.fetch(&slug).await {
+                Ok(r) => r,
+                Err(e) => {
+                    results.push(json!({ "slug": slug, "error": e }));
+                    continue;
+                }
+            };
+            let current = r["tags"].as_array().cloned().unwrap_or_default();
+            let has_tag = current.iter().any(|t| t["id"].as_str().is_some_and(|id| f.tags.iter().any(|x| x == id)));
+            let via_category = ids(&r["recipeCategory"]).iter().any(|c| f.categories.contains(c));
+            let new_tags: Vec<Value> = if add {
+                if has_tag || via_category {
+                    results.push(json!({ "slug": slug, "result": "already in the cookbook" }));
+                    continue;
+                }
+                current.iter().cloned().chain([tag.clone()]).collect()
+            } else {
+                if !has_tag {
+                    results.push(json!({ "slug": slug, "result": if via_category { "in the cookbook through its category, not a tag; change the recipe's categories" } else { "wasn't in the cookbook" } }));
+                    continue;
+                }
+                current.iter().filter(|t| !t["id"].as_str().is_some_and(|id| f.tags.iter().any(|x| x == id))).cloned().collect()
+            };
+            match m.call(Method::PATCH, &format!("/api/recipes/{slug}"), &[], Some(json!({ "tags": new_tags }))).await {
+                Ok(_) => {
+                    tracing::info!(user = m.user, slug, cookbook = cb["slug"].as_str().unwrap_or_default(),
+                                   "{} cookbook", if add { "added recipe to" } else { "removed recipe from" });
+                    let mut done = json!({ "slug": slug, "result": if add { "added" } else { "removed" }, "url": m.link(&slug) });
+                    if !add && via_category {
+                        done["note"] = json!("still in the cookbook through its category");
+                    }
+                    results.push(done);
+                }
+                Err(e) => results.push(json!({ "slug": slug, "error": e })),
+            }
+        }
+        ok_json(json!({
+            "cookbook": name,
+            "url": format!("{}/g/{}/cookbooks/{}", self.mealie.public_url, self.mealie.group_slug, cb["slug"].as_str().unwrap_or_default()),
+            "results": results,
+        }))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -959,6 +1352,7 @@ impl ServerHandler for Recipes {
                  category names (list_tags_and_categories), and always share the recipe link after saving. \
                  Put calories and macros in the nutrition fields (per serving), not in notes. For photos, use \
                  set_recipe_image with a public image URL, or create_image_upload_link for the user's own photo. \
+                 Cookbooks are tag-based collections: create_cookbook, then add_to_cookbook to put recipes in. \
                  Never delete without the user's explicit request.",
             )
     }

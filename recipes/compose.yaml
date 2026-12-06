@@ -3,7 +3,7 @@
 # and the MCP path to recipes-mcp. Data lives under the private /srv/docker tree, so the hourly rsync backs it up.
 services:
   mealie:
-    image: ghcr.io/mealie-recipes/mealie:v3.31.0
+    image: ghcr.io/mealie-recipes/mealie:v3.32.0
     container_name: mealie
     # journald so the dockerz Wazuh agent (which reads journald) ships these logs; tag = container name.
     # `docker logs` still works with this driver.
