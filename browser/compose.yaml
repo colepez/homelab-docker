@@ -1,0 +1,60 @@
+# Headless browser for the homelab Claude agent: Microsoft Playwright MCP (HTTP/SSE) behind its own VPN tunnel.
+# All browser traffic leaves through browser-vpn (gluetun, PIA WireGuard, a different region/server than the media
+# stack's tunnel). gluetun's kill switch blocks anything outside the tunnel, including the LAN.
+# The MCP port is published on the host loopback only; the agent reaches it over an SSH tunnel. The MCP server has
+# no auth of its own, so never publish it on a routable address.
+# WireGuard peer values come from stack env (minted per server; see the private repo's scripts/browser-pia-mint.py).
+services:
+  browser-vpn:
+    image: qmcgaw/gluetun@sha256:71388a455697b2cdfcbff789ba0de7be41272eebd3606373b32b0ca8647a62b3
+    container_name: browser-vpn
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    cap_drop:
+      - NET_RAW   # forces gluetun's DNS-based health check (same as the media tunnel)
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - TZ=${TZ}
+      - VPN_SERVICE_PROVIDER=custom
+      - VPN_TYPE=wireguard
+      - WIREGUARD_ENDPOINT_IP=${BROWSER_WG_ENDPOINT_IP}
+      - WIREGUARD_ENDPOINT_PORT=${BROWSER_WG_ENDPOINT_PORT}
+      - WIREGUARD_PUBLIC_KEY=${BROWSER_WG_PUBLIC_KEY}
+      - WIREGUARD_PRIVATE_KEY=${BROWSER_WG_PRIVATE_KEY}
+      - WIREGUARD_ADDRESSES=${BROWSER_WG_ADDRESSES}
+      - FIREWALL_INPUT_PORTS=8931
+      - HEALTH_TARGET_ADDRESSES=google.com:443,amazon.com:443
+      - HEALTH_RESTART_VPN=off
+    ports:
+      - "127.0.0.1:8931:8931"
+    networks:
+      - browser
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9999 >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 6
+      start_period: 90s
+    labels:
+      - autoheal=true
+
+  playwright-mcp:
+    image: mcr.microsoft.com/playwright/mcp:v0.0.88
+    container_name: playwright-mcp
+    restart: unless-stopped
+    network_mode: service:browser-vpn
+    depends_on:
+      browser-vpn:
+        condition: service_healthy
+    # The image entrypoint already passes --headless --browser chromium --no-sandbox.
+    # --isolated keeps the browser profile in memory: no cookies or logins persist between sessions.
+    command: ["--port", "8931", "--host", "0.0.0.0", "--allowed-hosts", "localhost:8931,127.0.0.1:8931", "--isolated"]
+    shm_size: 1gb
+    mem_limit: 2g
+    pids_limit: 512
+
+networks:
+  browser:
+    name: browser
