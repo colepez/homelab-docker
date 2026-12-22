@@ -1,0 +1,48 @@
+# Web application firewall (ModSecurity + OWASP Core Rule Set), watch-only.
+# The reverse proxy sends it a *copy* of each public request (nginx `mirror`) and ignores the reply, so it can
+# never block or break a site. It only writes a JSON audit record when a rule matches.
+# Request bodies are left out of the audit log on purpose (parts C/I): they can contain passwords.
+name: waf
+
+services:
+  waf:
+    image: owasp/modsecurity-crs:nginx-alpine@sha256:f6a6cbe6f1e23a36429038752e946a8f7c9a77496f794463918157846adc2ce1
+    container_name: waf
+    environment:
+      TZ: ${TZ}
+      BACKEND: http://waf-sink:80
+      MODSEC_RULE_ENGINE: DetectionOnly
+      BLOCKING_PARANOIA: "1"
+      MODSEC_AUDIT_ENGINE: RelevantOnly
+      MODSEC_AUDIT_LOG: /dev/stdout
+      MODSEC_AUDIT_LOG_FORMAT: JSON
+      MODSEC_AUDIT_LOG_PARTS: ABFHZ
+      MODSEC_AUDIT_LOG_RELEVANT_STATUS: "^$$"   # log rule matches only, never just because of the status code
+      MODSEC_RESP_BODY_ACCESS: "off"
+      ACCESSLOG: /dev/null
+      LOGLEVEL: crit
+      SET_REAL_IP_FROM: ${WAF_TRUSTED_PROXY}
+      REAL_IP_HEADER: X-Real-IP
+    networks: [edge]
+    depends_on: [waf-sink]
+    logging:
+      driver: journald
+      options:
+        tag: waf
+    mem_limit: 512m
+    restart: unless-stopped
+
+  waf-sink:
+    image: nginx:1.31.9-alpine
+    container_name: waf-sink
+    command:
+      - sh
+      - -c
+      - echo 'server { listen 80; access_log off; client_max_body_size 0; location / { return 204; } }' > /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'
+    networks: [edge]
+    mem_limit: 32m
+    restart: unless-stopped
+
+networks:
+  edge:
+    external: true
